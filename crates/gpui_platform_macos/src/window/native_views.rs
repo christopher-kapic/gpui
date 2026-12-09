@@ -11,7 +11,7 @@
 
 use super::{
     MacWindowState, convert_mouse_position, current_capslock, current_modifiers,
-    window_state_if_set, with_input_handler,
+    update_accesskit_view_focus, window_state_if_set, with_input_handler,
 };
 use crate::events::platform_input_from_native;
 use gpui::{
@@ -815,6 +815,30 @@ fn hit_test_native_view(
     id.filter(|id| lock.native_views.shown(*id).is_some())
 }
 
+/// Asks the native view that GPUI routes a point to, if any, which accessibility
+/// element is at that point, so assistive technology reaches native views the
+/// same way the mouse does.
+///
+/// `point` is in screen coordinates, as `accessibilityHitTest:` receives it.
+pub(super) fn accessibility_hit_test_native_view(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    point: NSPoint,
+) -> Option<*mut AnyObject> {
+    let native_window = window_state.try_lock()?.native_window;
+    // SAFETY: The window is live for as long as its state.
+    let position_in_window: NSPoint =
+        unsafe { msg_send![native_window, convertPointFromScreen: point] };
+    let id = hit_test_native_view(window_state, position_in_window)?;
+    let view = window_state
+        .try_lock()?
+        .native_views
+        .shown(id)?
+        .view
+        .clone();
+    // SAFETY: `view` is a live `NSView`, retained until this returns.
+    Some(unsafe { msg_send![&*view, accessibilityHitTest: point] })
+}
+
 /// Lets mouse events that GPUI routes to a native view fall through to it.
 extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObject {
     // SAFETY: `this` is the live GPUI view, whose state outlives it.
@@ -1381,18 +1405,14 @@ pub(super) fn gpui_view_is_focused(state: &MacWindowState) -> bool {
 /// Tells the accessibility adapter whether the GPUI view is first responder,
 /// which the window does not report correctly while that is changing.
 fn update_accessibility_focus(window_state: &Rc<Mutex<MacWindowState>>, is_first_responder: bool) {
-    let events = {
-        let Some(mut lock) = window_state.try_lock() else {
+    let (accesskit, is_focused) = {
+        let Some(lock) = window_state.try_lock() else {
             return;
         };
         let is_focused = is_first_responder && lock.native_window().isKeyWindow();
-        lock.accesskit_adapter
-            .as_mut()
-            .and_then(|adapter| adapter.update_view_focus_state(is_focused))
+        (lock.accesskit.clone(), is_focused)
     };
-    if let Some(events) = events {
-        events.raise();
-    }
+    update_accesskit_view_focus(accesskit, is_focused);
 }
 
 extern "C" fn become_first_responder(this: &AnyObject, _: Sel) -> Bool {
